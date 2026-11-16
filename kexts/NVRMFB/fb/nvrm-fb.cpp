@@ -169,6 +169,15 @@ static inline bool fbVerbose(void)
 #define FBLOGV(fmt, ...) do { if (fbVerbose()) { IOLog("NVRM-fb: " fmt "\n", ##__VA_ARGS__); kprintf("NVRM-fb: " fmt "\n", ##__VA_ARGS__); } \
     { char _tb[220]; snprintf(_tb, sizeof _tb, fmt, ##__VA_ARGS__); FBTRACE(_tb); } } while (0)
 static const char kPixelFormats[] = IO32BitDirectPixels "\0";
+// 30-bit depth (boot-arg nvfb30=0 turns it off). With only 32-bit depth offered, WindowServer composed every display of this
+// framebuffer in 8-bit BGRA, HDR10 included, while Apple's own framebuffers get 10-bit planes. Depth 1 is 30-bit, red in the
+// high bits as IOGraphics' IO30BitDirectPixels says: WindowServer then composes in l10r (Metal BGR10A2), which flipToMemory
+// scans out directly (nvrmL10rSwapMatrix).
+#ifndef IO30BitDirectPixels   // IOGraphicsTypes.h of the kernel SDK leaves it out
+#define IO30BitDirectPixels "--RRRRRRRRRRGGGGGGGGGGBBBBBBBBBB"
+#endif
+static const char kPixelFormats30[] = IO32BitDirectPixels "\0" IO30BitDirectPixels "\0";
+static bool g30Bit = true;
 static const UInt32 kNVRMFBSetTransform = 0x00000400;   // kIOFBSetTransform
 static const IODisplayModeID kModeId = 1;
 static const unsigned kTraceMax = 900;
@@ -580,6 +589,10 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     bool trialScaledMode(const IODetailedTimingInformationV2 &d);
     void probeScalerLimit();
     bool fHdrCapable = false, fHdrActive = false, fScan30 = false, fHdrMetaSet = false; unsigned fHdrMaxLumCode = 0;
+    // HDR10 in YCbCr 4:2:2 (nvrmHdr422Needed): the HDMI sink's TMDS limit when it takes 4:2:2 at 10 bits, 0 otherwise; the mode
+    // being set (fYccWant) and the one on the head (fYccActive) go out in 4:2:2.
+    unsigned fHdr422TmdsMHz = 0; bool fYccWant = false, fYccActive = false;
+    unsigned fHdmiTmdsMHz = 0;   // the HDMI sink's TMDS limit (nvrmEdidHdmiTmdsMHz), 0 when not HDMI: HDR10 in RGB 8 (nvrmHdrRgb8)
     struct NvKmsHDRStaticMetadata fHdrMeta = {};
     IOReturn setHdrMeta(const void *meta);
     static bool vrrAllowed();
@@ -745,15 +758,18 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     uint64_t vblPeriodAbs();
     thread_call_t fBars = nullptr;
     struct NVFlipEntry { struct NvKmsKapiMemory *mem; struct NvKmsKapiSurface *surf;
-                         unsigned w, h, pitch; UInt64 epoch, cookie; struct NvKmsKapiMemory *pin; };
+                         unsigned w, h, pitch; UInt64 epoch, cookie; struct NvKmsKapiMemory *pin; bool l10r; };
+    IOIndex fDepth = 0;   // the depth WindowServer set with the mode: 0 = 32-bit, 1 = 30-bit (g30Bit)
     NVFlipEntry fFlipCache[16] = {};
     IOSimpleLock *fFlipCacheLock = nullptr;
     unsigned    fFlipCacheN = 0, fFlipCount = 0, fFlipRejects = 0, fFlipEvict = 0;
     struct NvKmsKapiSurface *fFrontSurf = nullptr;
     NVRMHeadGateState fPrimaryGate;
     static inline volatile SInt32 sFlipLatched[8] = {};
-    bool flipToMemory(struct NvKmsKapiMemory *mem, unsigned w, unsigned h, unsigned pitch, int *rcOut, bool pure = false, UInt64 cookie = 0);
+    bool flipToMemory(struct NvKmsKapiMemory *mem, unsigned w, unsigned h, unsigned pitch, int *rcOut, bool pure = false, UInt64 cookie = 0,
+                      bool l10r = false);
     bool fSubmissionSeen = false, fSubmissionFaulted = false;
+    bool fFrontL10r = false;   // the surface on the head is an l10r flip (FB swap in the FMT matrix)
     // When the tracked flip was committed, so a flip still pending can be told late (another period will do) from
     // stuck (kFlipStuckUs since its submit, the head is faulted).
     uint64_t fFlipSubmitAbs = 0;
@@ -845,7 +861,7 @@ public:
     }
     void free() override;
     IOReturn enableController() override;
-    const char *getPixelFormats() override { return kPixelFormats; }
+    const char *getPixelFormats() override { return !fProxy && g30Bit ? kPixelFormats30 : kPixelFormats; }
     // macOS builds its mode list from getDisplayModes BEFORE it calls setDetailedTimings, and never re-reads it: a
     // mode added only in setDetailedTimings never reached WindowServer (36 added, 0 shown). So the
     // display's native-raster modes at every refresh rate NVKMS validated are offered from the first query on.
@@ -1158,6 +1174,7 @@ static void nvrmHeadOlut(struct NvKmsKapiHeadRequestedConfig *hr, struct NvKmsKa
 // to). Member detection keeps this file building against 615 headers, which have no such field, for baseline builds.
 // 3 = NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_UNKNOWN (620 nvkms-api-types.h; 615 has no such constant).
 static const NvU32 kNvrmColorFormatAuto = 3;
+static const NvU32 kNvrmColorFormatYCbCr422 = 1;   // NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_YCbCr422
 template <typename C> static auto nvrmAutoColorFormat(C *c, int) -> decltype(c->colorFormat = kNvrmColorFormatAuto, void())
 { c->colorFormat = kNvrmColorFormatAuto; }
 template <typename C> static void nvrmAutoColorFormat(C *, long) {}
@@ -1169,6 +1186,14 @@ static NvU32 gSurroundMask = 0, gSurroundMaskOrig = 0;   // boot-arg nvfbsurroun
 static bool gRotScale = false;                 // boot-arg nvfbrotscale
 static bool gHdrOn = false, gTenBit = false;   // boot-args nvfbhdr / nvfb10bit
 static int gColorBpc = 0, gColorFormat = (int)kNvrmColorFormatAuto, gColorRange = 0, gVibrance = 0;
+// HDR10's colorimetry on the link. WindowServer composes an HDR display in its own profile (the EDID's primaries) and encodes
+// PQ on the GPU; Apple's framebuffer sends that over DisplayPort with the HDR packet only, colorimetry left at the RGB
+// default. Declaring BT.2020 in the AVI infoframe made an HDMI monitor map those pixels from BT.2020 to its panel:
+// oversaturated next to the same desktop over Apple's driver. 0 (default) keeps the HDR packet and leaves colorimetry at
+// the default, as Apple does; 1 (sysctl debug.nvrmfb_hdr_bt2020 or boot-arg nvfbhdrbt2020=1) declares BT.2020 again.
+static int gHdrBt2020 = 0;
+// boot-arg nvfbhdr422=1: HDR10 above the 10-bit RGB limit goes out in YCbCr 4:2:2 at 10 bits as before (nvrmHdrRgb8 off)
+static bool gHdr422 = false;
 // The fallbacks below let this file compile against an NVKMS interface without the fields, and then the colour controls do
 // nothing at all: every build did exactly that while the archives came from a tree missing 620-color-range.patch. A build
 // of this kext must see the fields; build_rm620.sh makes the tree that has them.
@@ -1895,6 +1920,8 @@ void NVRMNVDAFramebuffer::takeEdid(const NvU8 *src, NvU32 size)
     nvrmEdidPanelSizeMm(fEdid, fEdidSize, &fEdidMmW, &fEdidMmH);
     if (!nvrmEdidVerticalRange(fEdid, fEdidSize, &fVrrMinHz, &fVrrMaxHz)) fVrrMinHz = fVrrMaxHz = 0;
     fHdrCapable = nvrmEdidHdrPq(fEdid, fEdidSize, &fHdrMaxLumCode);
+    fHdr422TmdsMHz = nvrmEdidHdmi422TmdsMHz(fEdid, fEdidSize);
+    fHdmiTmdsMHz = nvrmEdidHdmiTmdsMHz(fEdid, fEdidSize, false);
     if (fEdidSize < 128) return;
     bool twin = false;
     for (int k = 0; k < gNDpy && !twin; k++) {
@@ -2340,16 +2367,27 @@ NvBool NVRMNVDAFramebuffer::submitConfig(struct NvKmsKapiRequestedModeSetConfig 
                                                         vh->flags.colorFormatChanged);
         if (full) nvrmApplyColorPrefs(vh);
         if (gHdrOn && fHdrCapable && vh->modeSetConfig.bActive) {
-            // HDR10: PQ in BT.2100 colorimetry, 10 bits, the composited pixels passed through untouched. Every config for the
-            // head says so (a flip that left it out would fall back to SDR); a full mode set also flags the change, and also
-            // when it turns HDR off.
+            // HDR10: PQ in BT.2100 colorimetry, 10 bits. Every config for the head says so (a flip that left it out would
+            // fall back to SDR); a full mode set also flags the change, and also when it turns HDR off.
+            // No colour passthrough: NVKMS takes it only where the display HAL has supportsColorPassthrough, which in 620 is
+            // one display class, and refuses the whole request elsewhere, Blackwell included (ValidateColorPassthroughFlipState), so
+            // every HDR10 mode set failed. The composited PQ pixels take the pipeline SDR takes: no output transfer function
+            // and the output LUT off.
             struct NvKmsKapiHeadModeSetConfig &mc = vh->modeSetConfig;
             if (fHdrActive) {
                 mc.hdrInfoFrame.enabled = NV_TRUE; mc.hdrInfoFrame.eotf = NVKMS_INFOFRAME_EOTF_ST2084;
                 mc.hdrInfoFrame.staticMetadata = fHdrMeta;
-                mc.colorimetry = NVKMS_OUTPUT_COLORIMETRY_BT2100;
-                mc.postcompColorPassthrough = NV_TRUE;
-                if (!gColorBpc && mc.colorBpc == 0) mc.colorBpc = 10;
+                mc.colorimetry = gHdrBt2020 ? NVKMS_OUTPUT_COLORIMETRY_BT2100 : NVKMS_OUTPUT_COLORIMETRY_DEFAULT;
+                // Above the 10-bit RGB limit the head goes out in RGB at 8 bits (nvrmHdrRgb8), not 4:2:2; that needs the default
+                // colorimetry (BT.2100 asks NVKMS for at least 10 bits). nvfbhdr422=1, or a depth or format set by hand, keeps the rest.
+                const bool rgb8 = !gHdr422 && !gHdrBt2020 && nvrmHdrRgb8(mc.mode.timings.pixelClockHz, fHdmiTmdsMHz);
+                if (!gColorBpc && mc.colorBpc == 0) mc.colorBpc = rgb8 ? 8 : 10;
+                if (full && rgb8 && !gColorBpc)
+                    FBLOG("fb%u: HDR10 in RGB at 8 bits: pclk %u Hz is over the 10-bit HDMI limit (%u MHz, sink %u MHz)", fIndex,
+                          (unsigned)mc.mode.timings.pixelClockHz, (unsigned)kNvrmHdmi10BpcMaxPclkMHz, fHdmiTmdsMHz);
+                // A timing RGB at 10 bits does not fit (nvrmHdr422Needed): NVKMS is told 4:2:2, the encoding macOS was offered for
+                // it, rather than left to fall back from RGB on its own. A colour format set by boot-arg or sysctl comes first.
+                if (fYccActive && !rgb8 && (NvU32)gColorFormat == kNvrmColorFormatAuto) nvrmSetColorFormat(&mc, kNvrmColorFormatYCbCr422, 0);
                 mc.olut.enabled = NV_FALSE; mc.olut.lutSurface = NULL; mc.olut.lutEntries = 0;   // no gamma ramp on PQ content
             }
             if (full) {
@@ -2513,6 +2551,13 @@ void NVRMNVDAFramebuffer::sampleFire(thread_call_param_t p0, thread_call_param_t
     me->fSamples++;
     uint64_t deadline; clock_interval_to_deadline(10, kSecondScale, &deadline); me->scheduleCall(me->fSampler, deadline);
 }
+// The FMT override of the primary layer, named in the request: swap on for an l10r surface (nvrmL10rSwapMatrix), off otherwise
+static void nvrmLayerL10rSwap(struct NvKmsKapiLayerRequestedConfig *lr, bool l10r)
+{
+    nvrmL10rSwapMatrix(lr->config.matrixOverrides.fmtCtm.m);
+    lr->config.matrixOverrides.enabled.fmtCtm = l10r ? NV_TRUE : NV_FALSE;
+    lr->flags.matrixOverridesChanged = NV_TRUE;
+}
 bool NVRMNVDAFramebuffer::reflip()
 {
     NVRMDisplayGate gate; if (!gate.valid()) return false;
@@ -2536,6 +2581,7 @@ bool NVRMNVDAFramebuffer::reflip()
     hr->flags.activeChanged = hr->flags.displaysChanged = hr->flags.modeChanged = NV_TRUE;
     struct NvKmsKapiLayerRequestedConfig *lr = &hr->layerRequestedConfig[NVKMS_KAPI_LAYER_PRIMARY_IDX];
     lr->config.surface = front;
+    nvrmLayerL10rSwap(lr, front == fFrontSurf && fFrontL10r);   // a mode set takes the override from the request: keep the swap
     lr->config.srcWidth = (NvU16)fW; lr->config.srcHeight = (NvU16)fH;
     lr->config.dstWidth = (NvU16)fRasterW; lr->config.dstHeight = (NvU16)fRasterH;
     lr->config.compParams.compMode = NVKMS_COMPOSITION_BLENDING_MODE_OPAQUE;
@@ -3283,8 +3329,28 @@ bool NVRMNVDAFramebuffer::start(IOService *provider)
     setProperty("IOFBMemorySize", (unsigned long long)(8ull << 30), 64);
     IORecursiveLock *sl = startLock();
     if (!sl) { FBLOG("start lock alloc failed -- refusing to start"); return false; }
-    IORecursiveLockLock(sl); bool kapiOk = kapiInit();
+    IORecursiveLockLock(sl);
+    {   // output colour controls from the boot line (see gColorBpc); invalid values are ignored. Read before kapiInit(),
+        // whose publishTimingCaps() offers HDR10 only if gHdrOn is set by then, and under the start lock, so that no
+        // other instance publishes its range while this one is still reading.
+        static bool done; if (!done) { done = true;
+            UInt32 v = 0;
+            if (PE_parse_boot_argn("nvfbbpc", &v, sizeof v) && nvrmColorBpcValid(v)) gColorBpc = (int)v;
+            if (PE_parse_boot_argn("nvfbformat", &v, sizeof v) && nvrmColorFormatValid(v)) gColorFormat = (int)v;
+            if (PE_parse_boot_argn("nvfbrange", &v, sizeof v) && nvrmColorRangeValid(v)) gColorRange = (int)v;
+            if (PE_parse_boot_argn("nvfbvib", &v, sizeof v) && v <= 200) gVibrance = (int)v - 100;
+            gHdrOn = PE_parse_boot_argn("nvfbhdr", &v, sizeof v) && v;
+            gRotScale = PE_parse_boot_argn("nvfbrotscale", &v, sizeof v) && v;
+            gTenBit = PE_parse_boot_argn("nvfb10bit", &v, sizeof v) && v;
+            if (PE_parse_boot_argn("nvfbhdrbt2020", &v, sizeof v)) gHdrBt2020 = v ? 1 : 0;
+            gHdr422 = PE_parse_boot_argn("nvfbhdr422", &v, sizeof v) && v;
+            if (PE_parse_boot_argn("nvfb30", &v, sizeof v) && !v) { g30Bit = false; FBLOG("30-bit depth not offered (nvfb30=0): WindowServer composes in 8 bits"); }
+            if (gHdrOn || gTenBit) FBLOG("%s%s", gTenBit ? "10-bit scanout on mode changes (nvfb10bit=1) " : "", gHdrOn ? "HDR10 advertised for PQ displays (nvfbhdr=1)" : "");
+            if (gColorBpc || gColorFormat != 3 || gColorRange || gVibrance)
+                FBLOG("colour controls: bpc %d format %d range %d vibrance %d", gColorBpc, gColorFormat, gColorRange, gVibrance); } }
+    bool kapiOk = kapiInit();
     if (!kapiOk && fOwnsHead) { gHeadsTaken &= ~(1u << fHead); fOwnsHead = false; }
+    if (kapiOk) setProperty("NVRMFBFlipL10R", g30Bit && !fProxy ? kOSBooleanTrue : kOSBooleanFalse);   // NVAccel flips l10r here
     IORecursiveLockUnlock(sl);
     if (!kapiOk) {
         // nvfbheads=4 starts four framebuffer instances; the ones past the connected displays have nothing to drive and
@@ -3309,19 +3375,6 @@ bool NVRMNVDAFramebuffer::start(IOService *provider)
     }
     { char loc[12]; if (nvrmFbLocation(fIndex, loc, sizeof loc)) setLocation(loc); }   // distinct registry path per head
     if (fInternal) publishBacklight();   // before super::start(): IOFramebuffer::open looks for "backlight"
-    {   // output colour controls from the boot line (see gColorBpc); invalid values are ignored
-        static bool done; if (!done) { done = true;
-            UInt32 v = 0;
-            if (PE_parse_boot_argn("nvfbbpc", &v, sizeof v) && nvrmColorBpcValid(v)) gColorBpc = (int)v;
-            if (PE_parse_boot_argn("nvfbformat", &v, sizeof v) && nvrmColorFormatValid(v)) gColorFormat = (int)v;
-            if (PE_parse_boot_argn("nvfbrange", &v, sizeof v) && nvrmColorRangeValid(v)) gColorRange = (int)v;
-            if (PE_parse_boot_argn("nvfbvib", &v, sizeof v) && v <= 200) gVibrance = (int)v - 100;
-            gHdrOn = PE_parse_boot_argn("nvfbhdr", &v, sizeof v) && v;
-            gRotScale = PE_parse_boot_argn("nvfbrotscale", &v, sizeof v) && v;
-            gTenBit = PE_parse_boot_argn("nvfb10bit", &v, sizeof v) && v;
-            if (gHdrOn || gTenBit) FBLOG("%s%s", gTenBit ? "10-bit scanout on mode changes (nvfb10bit=1) " : "", gHdrOn ? "HDR10 advertised for PQ displays (nvfbhdr=1)" : "");
-            if (gColorBpc || gColorFormat != 3 || gColorRange || gVibrance)
-                FBLOG("colour controls: bpc %d format %d range %d vibrance %d", gColorBpc, gColorFormat, gColorRange, gVibrance); } }
     publishDdcBus();                     // before super::start() too: IOFramebuffer::open creates the I2C interface from it
     if (!super::start(provider)) {
         NVRMDisplayGate gate; if (gate.valid() && fOwnsHead) { gHeadsTaken &= ~(1u << fHead); fOwnsHead = false; }
@@ -3595,7 +3648,7 @@ IOReturn NVRMNVDAFramebuffer::setDisplayMode(IODisplayModeID mode, IOIndex depth
         return kIOReturnTimeout;
     }
     fNewIdOnce = 0;
-    if (depth != 0) return kIOReturnUnsupportedMode;
+    if (depth < 0 || depth > (g30Bit && !fProxy ? 1 : 0)) return kIOReturnUnsupportedMode;
     IOReturn result;
     if ((mode >> 16) == 4 && fSurN) {
         result = dtIndex(mode) >= 0 ? switchSurround(mode) : kIOReturnUnsupportedMode;
@@ -3603,7 +3656,7 @@ IOReturn NVRMNVDAFramebuffer::setDisplayMode(IODisplayModeID mode, IOIndex depth
         fPendingScaled = false;
         result = fCurId == kModeId
             ? (applyMode() ? kIOReturnSuccess : kIOReturnError)
-            : (fHdrWant = false, switchMode(kModeId, fBootMode, fBootW, fBootH, 0));
+            : (fHdrWant = fYccWant = false, switchMode(kModeId, fBootMode, fBootW, fBootH, 0));
     } else {
         int i = dtIndex(mode);
         if (i < 0) return kIOReturnUnsupportedMode;
@@ -3615,6 +3668,12 @@ IOReturn NVRMNVDAFramebuffer::setDisplayMode(IODisplayModeID mode, IOIndex depth
             NvU32 w = 0, h = 0; dtSurfaceSize(&fDT[i], &w, &h);
             const IODetailedTimingInformationV2 dt = fDT[i];
             fHdrWant = gHdrOn && fHdrCapable && dt.dynamicRange == kIODynamicRangeHDR10;
+            // the HDR10 timings validateDetailedTiming takes in 4:2:2, whatever encoding macOS wrote in the one it installed
+            fYccWant = fHdrWant && nvrmHdr422Needed(dt.pixelClock, fHdr422TmdsMHz);
+            if (fYccWant)
+                FBLOG("fb%u: mode 0x%x HDR10 in YCbCr 4:2:2: pclk %llu Hz, RGB at 10 bits needs %llu MHz, the HDMI sink takes %u (macOS's encoding 0x%x, %s bits)",
+                      fIndex, (unsigned)mode, (unsigned long long)dt.pixelClock, (unsigned long long)(dt.pixelClock * 5 / 4000000), fHdr422TmdsMHz,
+                      (unsigned)dt.pixelEncoding, dt.bitsPerColorComponent == kIOBitsPerColorComponent12 ? "12" : "other");
             {   // is it a scaled mode, and how heavy
                 const UInt64 tot = (UInt64)(dt.horizontalActive + dt.horizontalBlanking) * (dt.verticalActive + dt.verticalBlanking);
                 const unsigned hz = tot ? (unsigned)((dt.pixelClock + tot / 2) / tot) : 0;
@@ -3625,7 +3684,7 @@ IOReturn NVRMNVDAFramebuffer::setDisplayMode(IODisplayModeID mode, IOIndex depth
             if (result == kIOReturnSuccess) fCurDT = dt;
         }
     }
-    if (result == kIOReturnSuccess) refreshDisplayAudioProperties();
+    if (result == kIOReturnSuccess) { fDepth = depth; refreshDisplayAudioProperties(); }
     return result;
 }
 void NVRMNVDAFramebuffer::publishStartupTiming()
@@ -3641,7 +3700,7 @@ IOReturn NVRMNVDAFramebuffer::getCurrentDisplayMode(IODisplayModeID *mode, IOInd
     const UInt32 once = fNewIdOnce;
     if (once && OSCompareAndSwap(once, 0, &fNewIdOnce)) id = (IODisplayModeID)once;
     if (mode) *mode = id;
-    if (depth) *depth = 0;
+    if (depth) *depth = fDepth;
     return kIOReturnSuccess;
 }
 void NVRMNVDAFramebuffer::publishRotatedSizes(bool force)
@@ -3712,6 +3771,7 @@ static void dtRasterTurned(const IODetailedTimingInformationV2 *d, NvU32 *w, NvU
 bool NVRMNVDAFramebuffer::dtIsBootRaster(const IODetailedTimingInformationV2 &d) const
 {
     if (d.horizontalScaled || d.verticalScaled || d.horizontalActive != fBootW || d.verticalActive != fBootH) return false;
+    if (d.dynamicRange == kIODynamicRangeHDR10) return false;   // the boot raster is lit in SDR: its HDR10 twin is another mode
     const UInt64 tot = (UInt64)(d.horizontalActive + d.horizontalBlanking) * (d.verticalActive + d.verticalBlanking);
     return tot && (NvU32)((d.pixelClock + tot / 2) / tot) == (fBootMode.timings.refreshRate + 500) / 1000;
 }
@@ -3828,19 +3888,9 @@ unsigned NVRMNVDAFramebuffer::addKmsRefreshModes(unsigned n)
         if (r == 0 || !valid) continue;
         if (k.flags.interlaced || k.flags.doubleScan || !k.pixelClockHz || k.hTotal <= k.hVisible || k.vTotal <= k.vVisible ||
             k.hSyncStart < k.hVisible || k.hSyncEnd < k.hSyncStart || k.vSyncStart < k.vVisible || k.vSyncEnd < k.vSyncStart) continue;
-        int tmpl = -1; bool have = false, raster = false;
-        for (unsigned j = 0; j < n; j++) {
-            const IODetailedTimingInformationV2 &d = fDT[j];
-            if (d.horizontalActive != k.hVisible || d.verticalActive != k.vVisible) continue;
-            if (j < fromMac) raster = true;
-            // only an unscaled entry is this refresh rate on the panel; macOS's scaled desktops built on a rate we
-            // offered must not hide that rate's own mode (e.g. 1344x756@100 listed, 1920x1080@100 gone)
-            if (d.horizontalScaled || d.verticalScaled) continue;
-            const UInt64 dt = (UInt64)(d.horizontalActive + d.horizontalBlanking) * (d.verticalActive + d.verticalBlanking);
-            const NvU32 dhz = dt ? (NvU32)((d.pixelClock + dt / 2) / dt) : 0;
-            if (dhz + 1 >= hz && dhz <= hz + 1) { have = true; break; }
-            if (tmpl < 0 && j < fromMac && !d.horizontalScaled && !d.verticalScaled) tmpl = (int)j;
-        }
+        // what macOS lists for this raster and rate, HDR10 timings left out (nvrmRateSeed)
+        const NvrmRateSeed seed = nvrmRateSeed(fDT, n, fromMac, k.hVisible, k.vVisible, hz);
+        const int tmpl = seed.tmpl; const bool have = seed.have; bool raster = seed.raster;
         // A raster macOS never proposed is offered too when NVKMS validated it for this display and it fits the scanout
         // memory and the scaler. Without this, rasters that exist only in the EDID's DisplayID extension (most 100-240 Hz
         // modes, issue #29) and every raster above a 1080p firmware raster (a 4K monitor stuck at 1920x1080, issue #49)
@@ -3922,6 +3972,7 @@ unsigned NVRMNVDAFramebuffer::addKmsRefreshModes(unsigned n)
             for (unsigned j = 0; j < n; j++) {
                 const IODetailedTimingInformationV2 &d = fDT[j];
                 if (d.horizontalActive != k.hVisible || d.verticalActive != k.vVisible || d.horizontalScaled || d.verticalScaled) continue;
+                if (d.dynamicRange == kIODynamicRangeHDR10) continue;   // an SDR copy, from an SDR timing (nvrmRateSeed)
                 const UInt64 dt = (UInt64)(d.horizontalActive + d.horizontalBlanking) * (d.verticalActive + d.verticalBlanking);
                 const NvU32 dhz = dt ? (NvU32)((d.pixelClock + dt / 2) / dt) : 0;
                 if (dhz + 1 >= dhzWant && dhz <= dhzWant + 1) listed = true;
@@ -3984,11 +4035,11 @@ IOReturn NVRMNVDAFramebuffer::switchMode(IODisplayModeID id, const struct NvKmsK
     sp.planes[0].memory = fMem; sp.planes[0].offset = 0; sp.planes[0].pitch = pitch;
     // A 30-bit mode (HDR10, or nvfb10bit=1) scans an X2B10G10R10 surface; the accelerator is told in the nvScanoutInfo reply.
     const bool ten = fHdrWant || gTenBit;
-    const bool hdrBefore = fHdrActive;
-    fHdrActive = fHdrWant;
+    const bool hdrBefore = fHdrActive, yccBefore = fYccActive;
+    fHdrActive = fHdrWant; fYccActive = fYccWant;
     sp.width = w; sp.height = h; sp.format = ten ? NvKmsSurfaceMemoryFormatX2B10G10R10 : NvKmsSurfaceMemoryFormatX8R8G8B8;
     struct NvKmsKapiSurface *ns = fKms->createSurface(fDev, &sp);
-    if (!ns) { fHdrActive = hdrBefore; FBLOG("switchMode 0x%x: createSurface %ux%u pitch %u FAILED", (unsigned)id, w, h, pitch); return kIOReturnNoMemory; }
+    if (!ns) { fHdrActive = hdrBefore; fYccActive = yccBefore; FBLOG("switchMode 0x%x: createSurface %ux%u pitch %u FAILED", (unsigned)id, w, h, pitch); return kIOReturnNoMemory; }
     struct NvKmsKapiRequestedModeSetConfig *cfg = (struct NvKmsKapiRequestedModeSetConfig *)IOMalloc(sizeof *cfg);
     struct NvKmsKapiModeSetReplyConfig *rep = (struct NvKmsKapiModeSetReplyConfig *)IOMalloc(sizeof *rep);
     if (!cfg || !rep) { if (cfg) IOFree(cfg, sizeof *cfg); if (rep) IOFree(rep, sizeof *rep); fKms->destroySurface(fDev, ns); return kIOReturnNoMemory; }
@@ -4007,6 +4058,7 @@ IOReturn NVRMNVDAFramebuffer::switchMode(IODisplayModeID id, const struct NvKmsK
         hr->flags.activeChanged = hr->flags.displaysChanged = hr->flags.modeChanged = NV_TRUE;
         struct NvKmsKapiLayerRequestedConfig *lr = &hr->layerRequestedConfig[NVKMS_KAPI_LAYER_PRIMARY_IDX];
         lr->config.surface = shown; lr->config.srcWidth = (NvU16)w; lr->config.srcHeight = (NvU16)h;
+        nvrmLayerL10rSwap(lr, keepFront && fFrontL10r);
         lr->config.dstWidth = (NvU16)m.timings.hVisible; lr->config.dstHeight = (NvU16)m.timings.vVisible;
         lr->config.compParams.compMode = NVKMS_COMPOSITION_BLENDING_MODE_OPAQUE; lr->config.minPresentInterval = 1;
         lr->flags.surfaceChanged = lr->flags.srcXYChanged = lr->flags.srcWHChanged = lr->flags.dstXYChanged = lr->flags.dstWHChanged = NV_TRUE;
@@ -4019,7 +4071,7 @@ IOReturn NVRMNVDAFramebuffer::switchMode(IODisplayModeID id, const struct NvKmsK
     }
     IOFree(cfg, sizeof *cfg); IOFree(rep, sizeof *rep);
     if (!ok) {
-        fHdrActive = hdrBefore;
+        fHdrActive = hdrBefore; fYccActive = yccBefore;
         if (!fSubmissionFaulted) fKms->destroySurface(fDev, ns);
         if (fPendingScaled) {   // a scaled mode the head refused: remember how heavy, so validateDetailedTiming stops offering such modes
             const unsigned long long before = fScalerLimit;
@@ -4030,6 +4082,7 @@ IOReturn NVRMNVDAFramebuffer::switchMode(IODisplayModeID id, const struct NvKmsK
     }
     struct NvKmsKapiSurface *old = fSurf;
     fScan30 = ten;
+    fFrontL10r = keepFront && fFrontL10r;
     fSurf = ns; fFrontSurf = shown; fMode = m; fW = w; fH = h; fPitch = pitch;
     fRasterW = m.timings.hVisible; fRasterH = m.timings.vVisible; fCurId = id; fModeSet = true; fModeSwitches++;
     // ANV15-52: the committed mode lit the head. A flag left set (the wake failed, then
@@ -4068,6 +4121,10 @@ IOReturn NVRMNVDAFramebuffer::validateDetailedTiming(void *description, IOByteCo
     else if (d->scalerFlags & ~(UInt32)(kIOScaleStretchToFit | kIOScaleRotateFlags)) why = "unknown scaler flags";
     else if (d->horizontalBorderLeft | d->horizontalBorderRight | d->verticalBorderTop | d->verticalBorderBottom) why = "borders";
     else if (!d->pixelClock || !d->horizontalActive || !d->verticalActive) why = "empty timing";
+    else if (!nvrmTimingDepthOk(d->bitsPerColorComponent, d->dynamicRange == kIODynamicRangeHDR10)) why = "SDR above 8 bits per component";
+    else if (d->pixelEncoding == kIOPixelEncodingYCbCr422 &&
+             !(d->dynamicRange == kIODynamicRangeHDR10 && gHdrOn && fHdrCapable && nvrmHdr422Needed(d->pixelClock, fHdr422TmdsMHz)))
+        why = "YCbCr 4:2:2 (only for an HDR10 timing RGB at 10 bits does not fit)";
     else if ((d->scalerFlags & kIOScaleRotateFlags) && !(d->horizontalScaled && d->verticalScaled)) why = "rotation without a desktop size";
     else if ((d->scalerFlags & kIOScaleRotateFlags) && fBootW && (d->horizontalActive < fBootW || d->verticalActive < fBootH))
         why = "rotated raster smaller than the boot raster";
@@ -4093,9 +4150,10 @@ IOReturn NVRMNVDAFramebuffer::validateDetailedTiming(void *description, IOByteCo
         }
     }
     if (fValidateCalls <= 48 || why == nullptr)
-        FBLOGV("fb%u validateDetailedTiming #%u id 0x%x %ux%u%s%ux%u rotation 0x%x pclk %llu -> %s", fIndex, fValidateCalls, (unsigned)d->detailedTimingModeID,
-              d->horizontalActive, d->verticalActive, d->horizontalScaled ? " desktop " : "", d->horizontalScaled, d->verticalScaled,
-              (unsigned)(d->scalerFlags & kIOScaleRotateFlags), (unsigned long long)d->pixelClock, why ? why : "OK");
+        FBLOGV("fb%u validateDetailedTiming #%u id 0x%x %ux%u%s%ux%u rotation 0x%x pclk %llu enc 0x%x bpc 0x%x range 0x%x -> %s", fIndex, fValidateCalls,
+              (unsigned)d->detailedTimingModeID, d->horizontalActive, d->verticalActive, d->horizontalScaled ? " desktop " : "", d->horizontalScaled,
+              d->verticalScaled, (unsigned)(d->scalerFlags & kIOScaleRotateFlags), (unsigned long long)d->pixelClock, (unsigned)d->pixelEncoding,
+              (unsigned)d->bitsPerColorComponent, (unsigned)d->dynamicRange, why ? why : "OK");
     if (why) return kIOReturnUnsupportedMode;
     fValidateOk++;
     if (!d->minPixelClock) d->minPixelClock = d->pixelClock;
@@ -4104,7 +4162,7 @@ IOReturn NVRMNVDAFramebuffer::validateDetailedTiming(void *description, IOByteCo
         IODisplayModeInformation *info = &((IOFBDisplayModeDescription *)description)->info;
         const bool scaled = d->horizontalScaled && d->verticalScaled;
         const UInt64 tot = (UInt64)(d->horizontalActive + d->horizontalBlanking) * (d->verticalActive + d->verticalBlanking);
-        info->maxDepthIndex = 0;
+        info->maxDepthIndex = g30Bit ? 1 : 0;   // 30-bit as depth 1 (kPixelFormats30)
         info->nominalWidth = scaled ? d->horizontalScaled : d->horizontalActive;
         info->nominalHeight = scaled ? d->verticalScaled : d->verticalActive;
         info->refreshRate = tot ? (UInt32)((d->pixelClock << 16) / tot) : 0;
@@ -4300,7 +4358,7 @@ IOReturn NVRMNVDAFramebuffer::switchSurround(IODisplayModeID id)
     IOFree(cfg, sizeof *cfg); IOFree(rep, sizeof *rep);
     if (!ok) { if (!fSubmissionFaulted) fKms->destroySurface(fDev, ns); return kIOReturnUnsupportedMode; }
     struct NvKmsKapiSurface *old = fSurf;
-    fSurf = ns; fFrontSurf = ns; fSurActive = true; fMode = fSur[0].mode; fW = w; fH = h; fPitch = pitch;
+    fSurf = ns; fFrontSurf = ns; fFrontL10r = false; fSurActive = true; fMode = fSur[0].mode; fW = w; fH = h; fPitch = pitch;
     fRasterW = w; fRasterH = h; fCurId = id; fModeSet = true; fModeSwitches++; fCurShownKnown = false;
     publishFlipWait(); fHwVblTries = 0; fCurTransform = 0;
     if (old && old != ns) fKms->destroySurface(fDev, old);
@@ -4470,6 +4528,11 @@ IOReturn NVRMNVDAFramebuffer::setDetailedTimings(OSArray *array)
     publishStartupTiming();
     return kIOReturnSuccess;
 }
+static_assert((unsigned)kNvrmDepth8 == (unsigned)kIORangeBitsPerColorComponent8 && (unsigned)kNvrmDepth10 == (unsigned)kIORangeBitsPerColorComponent10 &&
+              (unsigned)kNvrmDepth8 == (unsigned)kIOBitsPerColorComponent8 && (unsigned)kNvrmDepth10 == (unsigned)kIOBitsPerColorComponent10 &&
+              (unsigned)kNvrmDepth12 == (unsigned)kIOBitsPerColorComponent12, "nvrm-fb-safety.h's depth bits are not IOGraphics'");
+static_assert((unsigned)kNvrmDynamicRangeHDR10 == (unsigned)kIODynamicRangeHDR10 &&
+              (unsigned)kNvrmDynamicRangeHDR10 == (unsigned)kIORangeDynamicRangeHDR10, "nvrm-fb-safety.h's HDR10 bit is not IOGraphics'");
 void NVRMNVDAFramebuffer::publishTimingCaps()
 {
     IODisplayScalerInformation si; nvu_zero(&si, sizeof si);
@@ -4496,18 +4559,37 @@ void NVRMNVDAFramebuffer::publishTimingCaps()
     r.minVerticalBlankingClocks = 0;    r.maxVerticalBlankingClocks = 8192;
     r.minVerticalSyncOffsetClocks = 0;  r.maxVerticalSyncOffsetClocks = 8192;
     r.minVerticalPulseWidthClocks = 1;  r.maxVerticalPulseWidthClocks = 8192;
-    r.maxNumLinks = 1; r.minLink0PixelClock = 25000; r.maxLink0PixelClock = 1200000;
+    // No link limits, as Apple's own framebuffers publish them: with maxNumLinks 1 and a link-0 maximum of 1200000 kHz macOS
+    // declined every timing above 300 MHz before asking the driver ("Declined ... because fbRange_a", code NotPermitted),
+    // whatever its encoding: an HDMI monitor kept none of its own 1080p 144 Hz or 4K 50 and 60 Hz timings, only the SDR
+    // copies the driver adds itself, and so had no HDR10 mode there. The pixel clock is still bounded by maxPixelClock above,
+    // the sink's clock by macOS ("Display_ClockLimit"), and a raster the EDID does not list by NVKMS in validateDetailedTiming.
+    r.maxNumLinks = 0; r.minLink0PixelClock = 0; r.maxLink0PixelClock = 0;
     r.supportedPixelEncoding = kIORangePixelEncodingRGB444; r.supportedBitsPerColorComponent = kIORangeBitsPerColorComponent8;
     r.supportedColorimetryModes = kIORangeColorimetryNativeRGB | kIORangeColorimetrysRGB; r.supportedDynamicRangeModes = kIORangeDynamicRangeSDR;
     if (gHdrOn && fHdrCapable) {   // a PQ-capable display: HDR10 timings in BT.2020/BT.2100 are offered next to the SDR ones
-        r.supportedColorimetryModes |= kIORangeColorimetryBT2020 | kIORangeColorimetryBT2100;
+        // With HDR10 in the range macOS makes every timing as wire formats and declines, before it asks the driver, each
+        // one whose encoding, depth, colorimetry or dynamic range the range does not list ("Declined ... because fbRange").
+        // On an HDMI monitor its SDR formats are BT.709 only: without BT.709 here every SDR timing was declined, macOS kept
+        // HDR10 timings and scaled modes, no mode was the default one, and System Settings did not show the display.
+        r.supportedColorimetryModes |= kIORangeColorimetryBT709 | kIORangeColorimetryBT2020 | kIORangeColorimetryBT2100;
         r.supportedDynamicRangeModes |= kIORangeDynamicRangeHDR10;
+        r.supportedBitsPerColorComponent |= kIORangeBitsPerColorComponent10;   // the depth macOS makes HDR10 timings at (nvrmTimingDepthOk)
+        if (fHdr422TmdsMHz) {
+            // An HDMI sink that takes 4:2:2: macOS makes it at 12 bits, after HDR10 RGB at 10 bits declined for the sink's clock
+            // ("Display_ClockLimit"). validateDetailedTiming keeps it to the HDR10 timings RGB does not fit (nvrmHdr422Needed),
+            // and SDR above 8 bits stays refused, so every other timing is installed in RGB as before.
+            r.supportedPixelEncoding |= kIORangePixelEncodingYCbCr422;
+            r.supportedBitsPerColorComponent |= kIORangeBitsPerColorComponent12;
+        }
     }
     OSData *g = OSData::withBytes(&r, sizeof r);
     if (g) { setProperty(kIOFBTimingRangeKey, g); g->release(); }
     setProperty(kIOFBProbeOptionsKey, (unsigned long long)kNVRMFBSetTransform, 32);
     FBLOG("fbmodes: published IOFBScalerInfo (up+down+rotate, max %ux%u) + IOFBTimingRange (25 MHz..%u MHz, 23..%u Hz) + IOFBProbeOptions 0x%x",
           fScalerMaxW, fScalerMaxH, (unsigned)kNvrmMaxPixelClockMHz, (unsigned)kNvrmMaxFrameRate, (unsigned)kNVRMFBSetTransform);
+    if (r.supportedPixelEncoding & kIORangePixelEncodingYCbCr422)
+        FBLOG("fb%u: HDR10 also in YCbCr 4:2:2 for the timings RGB at 10 bits does not fit (HDMI sink, TMDS %u MHz)", fIndex, fHdr422TmdsMHz);
 }
 IOReturn NVRMNVDAFramebuffer::getInformationForDisplayMode(IODisplayModeID mode, IODisplayModeInformation *info)
 {
@@ -4529,7 +4611,7 @@ IOReturn NVRMNVDAFramebuffer::getInformationForDisplayMode(IODisplayModeID mode,
         NvU32 rw = 0, rh = 0; dtRasterTurned(&d, &rw, &rh);
         const bool scaled = d.horizontalScaled && d.verticalScaled && !(d.horizontalScaled == rw && d.verticalScaled == rh);
         info->refreshRate = tot ? (UInt32)((d.pixelClock << 16) / tot) : (60u << 16);
-        info->maxDepthIndex = 0;
+        info->maxDepthIndex = g30Bit ? 1 : 0;
         // without ValidForHiRes, scaled modes stay out of the public mode list and HiDPI "looks like" sizes never show (#354)
         info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeAcceleratorBackedFlag
             | (scaled ? kDisplayModeNotPresetFlag | kDisplayModeValidForHiResFlag : 0);
@@ -4539,7 +4621,7 @@ IOReturn NVRMNVDAFramebuffer::getInformationForDisplayMode(IODisplayModeID mode,
         return kIOReturnSuccess;
     }
     nvu_zero(info, sizeof *info);
-    info->nominalWidth = fBootW ? fBootW : fW; info->nominalHeight = fBootH ? fBootH : fH; info->maxDepthIndex = 0;
+    info->nominalWidth = fBootW ? fBootW : fW; info->nominalHeight = fBootH ? fBootH : fH; info->maxDepthIndex = g30Bit ? 1 : 0;
     const NvU32 rr = fBootW ? fBootMode.timings.refreshRate : fMode.timings.refreshRate;
     info->refreshRate = rr ? (UInt32)(((UInt64)rr << 16) / 1000) : (60u << 16);
     info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeDefaultFlag | kDisplayModeAcceleratorBackedFlag;
@@ -4594,7 +4676,7 @@ IOReturn NVRMNVDAFramebuffer::getTimingInfoForDisplayMode(IODisplayModeID mode, 
 }
 IOReturn NVRMNVDAFramebuffer::getPixelInformation(IODisplayModeID mode, IOIndex depth, IOPixelAperture aperture, IOPixelInformation *pi)
 {
-    if (depth != 0 || aperture != kIOFBSystemAperture || !pi) return kIOReturnUnsupportedMode;
+    if (depth < 0 || depth > (g30Bit && !fProxy ? 1 : 0) || aperture != kIOFBSystemAperture || !pi) return kIOReturnUnsupportedMode;
     if (fProxy) {
         if (mode != kModeId) return kIOReturnUnsupportedMode;
         nvu_zero(pi, sizeof *pi);
@@ -4616,6 +4698,11 @@ IOReturn NVRMNVDAFramebuffer::getPixelInformation(IODisplayModeID mode, IOIndex 
     pi->bitsPerPixel = 32; pi->pixelType = kIORGBDirectPixels; pi->componentCount = 3; pi->bitsPerComponent = 8;
     pi->componentMasks[0] = 0x00ff0000; pi->componentMasks[1] = 0x0000ff00; pi->componentMasks[2] = 0x000000ff;
     strlcpy(pi->pixelFormat, IO32BitDirectPixels, sizeof pi->pixelFormat);
+    if (depth == 1) {   // 30-bit: --RRRRRRRRRRGGGGGGGGGGBBBBBBBBBB, the layout of l10r
+        pi->bitsPerComponent = 10;
+        pi->componentMasks[0] = 0x3ff00000; pi->componentMasks[1] = 0x000ffc00; pi->componentMasks[2] = 0x000003ff;
+        strlcpy(pi->pixelFormat, IO30BitDirectPixels, sizeof pi->pixelFormat);
+    }
     pi->flags = 0;
     FBLOGV("getPixelInformation 0x%x ap %d -> %ux%u bytesPerRow %u", (unsigned)mode, (int)aperture, pw, ph, pp);
     return kIOReturnSuccess;
@@ -4767,7 +4854,8 @@ static int nvrmfbColorSysctl SYSCTL_HANDLER_ARGS
     if (err || req->newptr == 0) return err;
     const int which = arg2;   // 0 bpc, 1 format, 2 range, 3 vibrance
     if ((which == 0 && !(v >= 0 && nvrmColorBpcValid((unsigned)v))) || (which == 1 && !(v >= 0 && nvrmColorFormatValid((unsigned)v))) ||
-        (which == 2 && !(v >= 0 && nvrmColorRangeValid((unsigned)v))) || (which == 3 && (v < -100 || v > 100))) return EINVAL;
+        (which == 2 && !(v >= 0 && nvrmColorRangeValid((unsigned)v))) || (which == 3 && (v < -100 || v > 100)) ||
+        (which == 4 && v != 0 && v != 1)) return EINVAL;
     if (v == *(int *)arg1) return 0;
     *(int *)arg1 = v;
     nvrmfbColorChanged(which != 3);
@@ -4777,6 +4865,7 @@ SYSCTL_PROC(_debug, OID_AUTO, nvrmfb_color_bpc, CTLTYPE_INT | CTLFLAG_RW | CTLFL
 SYSCTL_PROC(_debug, OID_AUTO, nvrmfb_color_format, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, &gColorFormat, 1, nvrmfbColorSysctl, "I", "output colour format: 0 RGB, 1 YCbCr 4:2:2, 2 YCbCr 4:4:4, 3 automatic");
 SYSCTL_PROC(_debug, OID_AUTO, nvrmfb_color_range, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, &gColorRange, 2, nvrmfbColorSysctl, "I", "output range: 0 automatic, 1 full, 2 limited");
 SYSCTL_PROC(_debug, OID_AUTO, nvrmfb_color_vibrance, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, &gVibrance, 3, nvrmfbColorSysctl, "I", "saturation gain in percent, -100 (grey) to 100 (double); 0 off");
+SYSCTL_PROC(_debug, OID_AUTO, nvrmfb_hdr_bt2020, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, &gHdrBt2020, 4, nvrmfbColorSysctl, "I", "HDR10 colorimetry: 0 the RGB default, as Apple's framebuffers; 1 BT.2020");
 static void nvrmfbInstallSysctl(void)
 {
     if (gFbSysctl) return; gFbSysctl = true;
@@ -4793,6 +4882,7 @@ static void nvrmfbInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvrmfb_flip_latch_late); sysctl_register_oid(&sysctl__debug_nvrmfb_flip_latch_deferred); sysctl_register_oid(&sysctl__debug_nvrmfb_flip_latch_auto);
     sysctl_register_oid(&sysctl__debug_nvrmfb_color_bpc); sysctl_register_oid(&sysctl__debug_nvrmfb_color_format);
     sysctl_register_oid(&sysctl__debug_nvrmfb_color_range); sysctl_register_oid(&sysctl__debug_nvrmfb_color_vibrance);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_hdr_bt2020);
 }
 
 bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
@@ -5046,7 +5136,8 @@ IOReturn NVRMNVDAFramebuffer::callPlatformFunction(const OSSymbol *functionName,
         const bool pureHome = home && fModeSet;
         if (pureHome) { fHomePure++; if (fHomePure <= 4) FBLOG("home flip #%u: pure (head %u already lit, no modeset)", fHomePure, fHead); }
         bool ok = flipToMemory(home ? nullptr : (struct NvKmsKapiMemory *)f->kapiMemory,
-                               f->width, f->height, f->pitch, &rc, !home || pureHome, f->allocationCookie);
+                               f->width, f->height, f->pitch, &rc, !home || pureHome, f->allocationCookie,
+                               !home && (f->flags & NVRM_FLIP_FLAG_L10R) != 0);
         f->flipResult = rc;
         // Busy: the previous flip is still on its way to the panel; the caller keeps its frame and presents the next.
         return ok ? kIOReturnSuccess : rc == (int)NV_KMS_FLIP_RESULT_IN_PROGRESS ? kIOReturnBusy : (fHeadSlept || !rmGpuReady()) ? kIOReturnNotReady : kIOReturnIOError;
@@ -5056,7 +5147,7 @@ IOReturn NVRMNVDAFramebuffer::callPlatformFunction(const OSSymbol *functionName,
         if (!f || f->version != NVRM_FLIP_ABI_VERSION) return kIOReturnBadArgument;
         int rc = -1;
         bool ok = flipToMemory((struct NvKmsKapiMemory *)f->kapiMemory,
-                               f->width, f->height, f->pitch, &rc, false, f->allocationCookie);
+                               f->width, f->height, f->pitch, &rc, false, f->allocationCookie, (f->flags & NVRM_FLIP_FLAG_L10R) != 0);
         f->flipResult = rc;
         return ok ? kIOReturnSuccess : rc == (int)NV_KMS_FLIP_RESULT_IN_PROGRESS ? kIOReturnBusy : (fHeadSlept || !rmGpuReady()) ? kIOReturnNotReady : kIOReturnIOError;
     }
@@ -5076,8 +5167,9 @@ IOReturn NVRMNVDAFramebuffer::callPlatformFunction(const OSSymbol *functionName,
 }
 
 bool NVRMNVDAFramebuffer::flipToMemory(struct NvKmsKapiMemory *mem, unsigned w, unsigned h,
-                                   unsigned pitch, int *rcOut, bool pure, UInt64 cookie)
+                                   unsigned pitch, int *rcOut, bool pure, UInt64 cookie, bool l10r)
 {
+    if (!mem || !g30Bit) l10r = false;
     NVRMDisplayGate gate; if (!gate.valid() || fSubmissionFaulted) return false;
     retain();
     NVRMCallReference callReference(this);
@@ -5109,7 +5201,8 @@ bool NVRMNVDAFramebuffer::flipToMemory(struct NvKmsKapiMemory *mem, unsigned w, 
         // change. Requiring the current epoch makes a reused address always take a fresh surface.
         for (unsigned i = 0; i < fFlipCacheN; i++)
             if (fFlipCache[i].epoch == epoch && fFlipCache[i].cookie == cookie && fFlipCache[i].mem == mem &&
-                fFlipCache[i].pitch == pitch && fFlipCache[i].w == w && fFlipCache[i].h == h) { surf = fFlipCache[i].surf; break; }
+                fFlipCache[i].pitch == pitch && fFlipCache[i].w == w && fFlipCache[i].h == h && fFlipCache[i].l10r == l10r) {
+                surf = fFlipCache[i].surf; break; }
         IOSimpleLockUnlockEnableInterrupt(fFlipCacheLock, state);
     }
     if (!surf) {
@@ -5141,11 +5234,13 @@ bool NVRMNVDAFramebuffer::flipToMemory(struct NvKmsKapiMemory *mem, unsigned w, 
         if (!pin) return false;
         struct NvKmsKapiCreateSurfaceParams sp = {};
         sp.planes[0].memory = pin; sp.planes[0].offset = 0; sp.planes[0].pitch = pitch;
-        sp.width = w; sp.height = h; sp.format = NvKmsSurfaceMemoryFormatX8R8G8B8;
+        // l10r holds red in the high bits; NVKMS's only 10-bit layouts hold it in the low bits: the layer's FMT matrix swaps
+        // red and blue back (nvrmL10rSwapMatrix, set below on every flip)
+        sp.width = w; sp.height = h; sp.format = l10r ? NvKmsSurfaceMemoryFormatX2B10G10R10 : NvKmsSurfaceMemoryFormatX8R8G8B8;
         surf = fKms->createSurface(fDev, &sp);
         if (!surf) { fKms->freeMemory(fDev, pin); return false; }
         entry.mem = mem; entry.surf = surf; entry.pin = pin; entry.cookie = cookie; entry.epoch = epoch;
-        entry.w = w; entry.h = h; entry.pitch = pitch;
+        entry.w = w; entry.h = h; entry.pitch = pitch; entry.l10r = l10r;
         if (slot >= fFlipCacheN) fFlipCacheN = slot + 1;
     }
     struct NvKmsKapiRequestedModeSetConfig *cfg =
@@ -5175,6 +5270,8 @@ bool NVRMNVDAFramebuffer::flipToMemory(struct NvKmsKapiMemory *mem, unsigned w, 
     lr->config.minPresentInterval = pure ? (NvU8)(gFlipInterval < 0 ? 0 : gFlipInterval > 4 ? 4 : gFlipInterval) : 0;
     lr->config.tearing = NV_FALSE;
     lr->flags.surfaceChanged = NV_TRUE;
+    // every flip says whether the FMT swap is on: KAPI keeps the last override until a flip names it again
+    nvrmLayerL10rSwap(lr, l10r);
     if (!lean)
         lr->flags.srcXYChanged = lr->flags.srcWHChanged = lr->flags.dstXYChanged = lr->flags.dstWHChanged = NV_TRUE;
     const uint64_t ft0 = mach_absolute_time();
@@ -5187,7 +5284,7 @@ bool NVRMNVDAFramebuffer::flipToMemory(struct NvKmsKapiMemory *mem, unsigned w, 
     IOFree(cfg, sizeof *cfg); IOFree(rep, sizeof *rep);
     if (rcOut) *rcOut = rc;
     const bool accepted = ok && rc == NV_KMS_FLIP_RESULT_SUCCESS;
-    if (accepted) fFrontSurf = surf;
+    if (accepted) { fFrontSurf = surf; fFrontL10r = l10r; }
     fFlipCount++;
     if (fFlipCount <= 8 || (fFlipCount % 600) == 0)
         FBLOG("flipToMemory #%u -> ok %u rc %d (surface %s memory %s)",

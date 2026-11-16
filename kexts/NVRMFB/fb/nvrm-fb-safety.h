@@ -217,6 +217,112 @@ static inline unsigned nvrmHdrLuminanceFromCode(unsigned code)
     v = v * frac[code % 32] / 1000;
     return v > 65535 ? 65535 : (unsigned)v;
 }
+// IOGraphics' colour-depth bits: the same values in a timing range (kIORangeBitsPerColorComponent*) and in a detailed timing
+// (kIOBitsPerColorComponent*).
+enum { kNvrmDepth8 = 0x2, kNvrmDepth10 = 0x4, kNvrmDepth12 = 0x8 };
+// macOS makes one timing per wire format it wants to try and drops, before it asks the driver, each format whose depth the
+// framebuffer's range does not list. It asks for HDR10 at 12 and at 10 bits, never at 8, so a range that offers HDR10 has to
+// list 10 bits or no HDR10 timing is ever made. With 10 bits listed it also tries every SDR timing at 10 bits before 8; only
+// an HDR10 mode has a 30-bit scanout here, so an SDR timing above 8 bits is refused and macOS installs the 8-bit one, as
+// it did while the range listed 8 bits alone.
+static inline bool nvrmTimingDepthOk(unsigned depth, bool hdr10) { return hdr10 || depth <= kNvrmDepth8; }
+// ---- 30-bit scan-out of l10r ----
+// macOS's 10-bit surfaces (l10r, Metal BGR10A2) hold red in bits 20-29 and blue in bits 0-9; NVKMS's 10-bit layouts
+// (X2B10G10R10) read red from bits 0-9. The layer's FMT matrix, S15.16 rows in R, G, B order applied to what the window read,
+// puts each channel back: red from what was read as blue, blue from what was read as red.
+static inline void nvrmL10rSwapMatrix(int m[3][4])
+{
+    for (int r = 0; r < 3; r++) for (int c = 0; c < 4; c++) m[r][c] = 0;
+    m[0][2] = 0x10000; m[1][1] = 0x10000; m[2][0] = 0x10000;
+}
+// IOGraphics' HDR10 bit, the same value in a timing range (kIORangeDynamicRangeHDR10) and in a detailed timing
+// (kIODynamicRangeHDR10).
+enum { kNvrmDynamicRangeHDR10 = 0x2 };
+// ---- HDR10 in YCbCr 4:2:2 over HDMI ----
+// RGB at 10 bits sends 1.25 TMDS characters per pixel; 4:2:2 is carried at 12 bits in the clock of 8-bit RGB. So 3840x2160 at
+// 60 Hz (594 MHz) fits an HDMI 2.0 sink's 600 MHz in RGB at 8 bits and in 4:2:2, but not in RGB at 10 bits (742.5 MHz): with
+// RGB the only encoding offered, macOS had no HDR10 timing for 4K at 50 and 60 Hz. NVKMS takes 4:2:2 with BT.2100 on HDMI
+// (its AVI infoframe says BT.2020 YCC); 4:2:0 with BT.2100 it refuses (nvChooseCurrentColorFormatAndRangeEvo).
+// IOGraphics' encoding bits, the same values in a timing range and in a detailed timing.
+enum { kNvrmEncodingRGB444 = 0x1, kNvrmEncodingYCbCr422 = 0x4 };
+// An HDMI sink's TMDS limit in MHz from its EDID, the way NVKMS reads it: the HDMI Forum block's (or SCDB's) maximum TMDS
+// character rate, at least 340 and at most HDMI 2.0's 600; 340 with only the HDMI 1.4 block; 0 when the sink is not HDMI.
+// With want422, also 0 unless the sink takes YCbCr 4:2:2 at 10 bits: 10-bit deep colour and 4:2:2 listed (EDID 1.4: the
+// feature byte and at least 10 bits per component; earlier: the CTA extension's YCbCr 4:2:2 flag).
+static inline unsigned nvrmEdidHdmiTmdsMHz(const unsigned char *e, unsigned n, bool want422)
+{
+    if (!e || n < 256 || e[18] != 1) return 0;
+    bool ycc422 = false, hdmi = false, dc30 = false; unsigned hfMHz = 0;
+    if (e[19] >= 4) ycc422 = (e[20] & 0x80) && (e[24] & 0x10) && ((e[20] >> 4) & 7) >= 3 && ((e[20] >> 4) & 7) <= 6;
+    for (unsigned blk = 128; blk + 128 <= n; blk += 128) {
+        const unsigned char *x = e + blk;
+        if (x[0] != 0x02) continue;
+        if (e[19] < 4 && x[1] >= 1 && (x[3] & 0x10)) ycc422 = true;
+        const unsigned end = x[2] < 4 ? 4 : (x[2] > 127 ? 127 : x[2]);
+        for (unsigned i = 4; i < end;) {
+            const unsigned tag = x[i] >> 5, len = x[i] & 31;
+            if (i + 1 + len > end) break;
+            const unsigned char *d = x + i + 1;
+            const unsigned oui = len >= 3 ? (unsigned)d[0] | ((unsigned)d[1] << 8) | ((unsigned)d[2] << 16) : 0;
+            if (tag == 3 && oui == 0x000c03) { hdmi = true; if (len >= 6 && (d[5] & 0x10)) dc30 = true; }
+            if (tag == 3 && oui == 0xc45dd8 && len >= 5) hfMHz = d[4] * 5u;
+            if (tag == 7 && len >= 5 && d[0] == 0x79) hfMHz = d[4] * 5u;   // HDMI Forum SCDB: the extended tag and 2 bytes where the OUI was
+            i += 1 + len;
+        }
+    }
+    if (!hdmi || (want422 && (!dc30 || !ycc422))) return 0;
+    unsigned mhz = 340;
+    if (hfMHz > mhz) mhz = hfMHz;
+    return mhz > 600 ? 600 : mhz;
+}
+static inline unsigned nvrmEdidHdmi422TmdsMHz(const unsigned char *e, unsigned n) { return nvrmEdidHdmiTmdsMHz(e, n, true); }
+// An HDR10 timing goes out in 4:2:2 only when RGB at 10 bits does not fit the sink and 4:2:2 does; every other one stays RGB.
+static inline bool nvrmHdr422Needed(unsigned long long pixelClockHz, unsigned tmdsMHz)
+{
+    const unsigned long long limit = (unsigned long long)tmdsMHz * 1000000ull;
+    return tmdsMHz && pixelClockHz * 5 > limit * 4 && pixelClockHz <= limit;
+}
+// NVKMS sends RGB at 10 bits over HDMI only up to this pixel clock on every display class from Ampere on, Blackwell included
+// (hdmiTmds10BpcMaxPClkMHz in nvkms-hal.c), whatever the sink takes; above it, left to itself, it falls back to YCbCr 4:2:2.
+enum { kNvrmHdmi10BpcMaxPclkMHz = 324 };
+// An HDR10 timing goes out in RGB at 8 bits when RGB at 10 bits does not fit (the GPU's limit above, or 1.25 times the clock
+// over the sink's TMDS limit) and RGB at 8 bits does: sharp text with full chroma rather than NVKMS's 4:2:2, which looked
+// soft and dull on an HDMI monitor at 1080p 144 Hz (339.95 MHz). tmdsMHz is the HDMI sink's limit, 0 when not HDMI.
+static inline bool nvrmHdrRgb8(unsigned long long pixelClockHz, unsigned tmdsMHz)
+{
+    if (!tmdsMHz || !pixelClockHz) return false;
+    const unsigned long long sink = (unsigned long long)tmdsMHz * 1000000ull;
+    const unsigned long long gpu10 = (unsigned long long)kNvrmHdmi10BpcMaxPclkMHz * 1000000ull;
+    const unsigned long long rgb10 = gpu10 < sink * 4 / 5 ? gpu10 : sink * 4 / 5;
+    return pixelClockHz > rgb10 && pixelClockHz <= sink;
+}
+// What macOS's list says about one raster and refresh rate NVKMS validated, before the driver adds that rate itself: whether the
+// raster is listed (raster), whether the rate is listed unscaled (have), and which of macOS's timings the copy starts from
+// (tmpl, -1 for none). The rates added this way are SDR desktop modes. With HDR10 in the range macOS lists HDR10 timings too,
+// and an HDR10 timing is another mode, as it is for the boot raster and for the mode on the head: it lists neither the raster
+// nor the rate in SDR, and it is never the template. A rate copied from one was an HDR10 timing itself, at a rate macOS had
+// not proposed in HDR10: it was never taken for the boot raster, and when macOS asked for it the mode set was an HDR10 one
+// that the head refused, so a monitor stayed on the driver's stand-in mode.
+// Only an unscaled entry is the refresh rate on the panel: macOS's scaled desktops built on a rate the driver offered must not
+// hide that rate's own mode (e.g. 1344x756@100 listed, 1920x1080@100 gone). T has IODetailedTimingInformationV2's fields.
+struct NvrmRateSeed { bool raster, have; int tmpl; };
+template <class T>
+static inline NvrmRateSeed nvrmRateSeed(const T *dt, unsigned n, unsigned fromMac, unsigned w, unsigned h, unsigned hz)
+{
+    NvrmRateSeed s = { false, false, -1 };
+    for (unsigned j = 0; j < n; j++) {
+        const T &d = dt[j];
+        if (d.horizontalActive != w || d.verticalActive != h) continue;
+        if (d.dynamicRange == kNvrmDynamicRangeHDR10) continue;
+        if (j < fromMac) s.raster = true;
+        if (d.horizontalScaled || d.verticalScaled) continue;
+        const unsigned long long t = (unsigned long long)(d.horizontalActive + d.horizontalBlanking) * (d.verticalActive + d.verticalBlanking);
+        const unsigned dhz = t ? (unsigned)((d.pixelClock + t / 2) / t) : 0;
+        if (dhz + 1 >= hz && dhz <= hz + 1) { s.have = true; break; }
+        if (s.tmpl < 0 && j < fromMac) s.tmpl = (int)j;
+    }
+    return s;
+}
 // ---- Bounded waits ----
 // Try `tryFn()` until it succeeds or `totalMs` has passed, sleeping `stepMs` between tries. Returns whether it succeeded.
 // A WindowServer thread that waits forever on a lock someone else holds is killed by the watchdog after two minutes
