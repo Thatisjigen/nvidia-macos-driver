@@ -53,6 +53,9 @@ static const char *nv_xnu_fw_path(nv_firmware_type_t t, nv_firmware_chip_family_
 
 #define TRC do { static bool _t = false; if (!_t) { _t = true; kprintf("NVRM-xnu: >%s\n", __func__); } } while (0)
 static inline void nvx2_memset(void *d, int c, size_t n) { __asm__ __volatile__("rep stosb" : "+D"(d), "+c"(n) : "a"(c) : "memory"); }
+// n a multiple of 8. String stores into uncached memory are not combined: each element is a bus write of its own, so
+// rep stosb wrote such a buffer one byte at a time, about 23 MB/s.
+static inline void nvx2_zero_qwords(void *d, size_t n) { size_t q = n >> 3; __asm__ __volatile__("rep stosq" : "+D"(d), "+c"(q) : "a"(0ULL) : "memory"); }
 static inline void nvx2_memcpy(void *d, const void *s, size_t n) { __asm__ __volatile__("rep movsb" : "+D"(d), "+S"(s), "+c"(n) : : "memory"); }
 
 extern "C" {
@@ -1120,7 +1123,12 @@ NV_STATUS NV_API_CALL nv_alloc_pages(nv_state_t *nv, NvU32 page_count, NvU64 pag
                        bytes >> 10, pageSize, (unsigned)contiguous, cache_type); return NV_ERR_NO_MEMORY; }
     if (md->prepare() != kIOReturnSuccess) { kprintf("NVRM-xnu:   prepare FAILED\n"); md->release(); return NV_ERR_NO_MEMORY; }
     void *va = md->getBytesNoCopy();
-    if (zeroed && va) nvx2_memset(va, 0, (size_t)bytes);
+    // An uncached buffer is zeroed 8 bytes per store. One byte per store took 2.9 s of every system sleep, for the 68 MB
+    // buffer RM allocates on its way to standby, and 0.16 s of the GPU's start. The same bytes through the same mapping.
+    if (zeroed && va) {
+        if (cache_type == NV_MEMORY_UNCACHED && !((uintptr_t)va & 7) && !(bytes & 7)) nvx2_zero_qwords(va, (size_t)bytes);
+        else nvx2_memset(va, 0, (size_t)bytes);
+    }
     NvU32 n = contiguous ? 1 : page_count;
     for (NvU32 i = 0; i < n; i++) {
         IOByteCount len = 0;
