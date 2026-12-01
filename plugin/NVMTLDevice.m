@@ -3772,3 +3772,4 @@ static BOOL nvmtl_ca_apple3_caller(const void *ra)
 #import "NVMTLVendorCompiler.m"
 #include "nvmtl_vk.c"
 #import "NVMTLSass.m"
+#import "NVMTLLoginWindowCache.m"
